@@ -1,0 +1,127 @@
+name: Release
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.conclusion == 'success')
+    steps:
+      - name: Resolve target commit
+        id: target
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          DISPATCH_SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_run" ]; then
+            echo "sha=$WORKFLOW_RUN_SHA" >> "$GITHUB_OUTPUT"
+          else
+            echo "sha=$DISPATCH_SHA" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.target.outputs.sha }}
+          fetch-depth: 0
+
+      - name: Resolve version
+        id: version
+        run: |
+          version="$(awk -F': *' '/^version:/ {print $2; exit}' metadata.yaml | tr -d '[:space:]')"
+          if ! [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "metadata.yaml version must look like vX.Y.Z, got: $version" >&2
+            exit 1
+          fi
+          echo "tag=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Check whether release exists
+        id: exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Release $TAG already exists; skipping."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build release notes
+        if: steps.exists.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+          TARGET_SHA: ${{ steps.target.outputs.sha }}
+        run: |
+          version_number="${TAG#v}"
+          awk -v ver="$version_number" '
+            index($0, "## [" ver "]") == 1 { capture = 1; next }
+            /^## \[/ { capture = 0 }
+            capture
+          ' CHANGELOG.md > release_notes.md
+          if [ -z "$(tr -d '[:space:]' < release_notes.md)" ]; then
+            echo "CHANGELOG.md is missing an entry for $version_number" >&2
+            exit 1
+          fi
+
+          prev_tag="$(git describe --tags --abbrev=0 --match 'v*' "${TARGET_SHA}^" 2>/dev/null || true)"
+          if [ -n "$prev_tag" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/compare/$prev_tag...$TARGET_SHA" --paginate \
+              --jq '.commits[] | .author.login // empty' > contributors.txt
+          else
+            gh api "repos/$GITHUB_REPOSITORY/contributors?per_page=100" --paginate \
+              --jq '.[] | select(.type == "User") | .login' > contributors.txt
+          fi
+
+          contributors="$(sort -fu contributors.txt | grep -Ev '\[bot\]$' || true)"
+          if [ -n "$contributors" ]; then
+            {
+              echo ""
+              echo "### 贡献者"
+              echo ""
+              while IFS= read -r login; do
+                [ -n "$login" ] && echo "- @$login"
+              done <<< "$contributors"
+            } >> release_notes.md
+          fi
+
+          if [ -n "$prev_tag" ]; then
+            printf '\n**完整变更**: https://github.com/%s/compare/%s...%s\n' \
+              "$GITHUB_REPOSITORY" "$prev_tag" "$TAG" >> release_notes.md
+          fi
+          printf '\n完整记录见 [CHANGELOG.md](https://github.com/%s/blob/%s/CHANGELOG.md)。\n' \
+            "$GITHUB_REPOSITORY" "$TAG" >> release_notes.md
+
+      - name: Create release
+        if: steps.exists.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+          TARGET_SHA: ${{ steps.target.outputs.sha }}
+        run: |
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            gh release create "$TAG" --verify-tag --title "$TAG" --notes-file release_notes.md
+          else
+            gh release create "$TAG" --target "$TARGET_SHA" --title "$TAG" --notes-file release_notes.md
+          fi
