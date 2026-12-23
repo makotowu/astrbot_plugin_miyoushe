@@ -2,6 +2,7 @@
 
 import asyncio
 import importlib
+import json
 import os
 import sys
 import tempfile
@@ -245,6 +246,73 @@ class PushManagementTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.plugin._is_group_admin(ev))
         ev.message_obj.group.group_admins = []
         self.assertFalse(await self.plugin._is_group_admin(ev))
+
+    async def test_empty_sender_id_is_not_admin_without_group_owner(self):
+        ev = event(platform="telegram", raw_role=None)
+        ev.message_obj.sender.user_id = ""
+        self.assertFalse(await self.plugin._is_group_admin(ev))
+
+    async def test_legacy_isolated_group_sessions_are_migrated_before_status(self):
+        self.plugin.push_data.push_groups["gs_announce"] = [
+            "test-bot:GroupMessage:20001_10001",
+            "test-bot:GroupMessage:20002_10001",
+        ]
+        self.plugin.context.platform_manager.platform_insts = [
+            types.SimpleNamespace(
+                meta=lambda: types.SimpleNamespace(id="test-bot", name="aiocqhttp")
+            )
+        ]
+        output = await self.plugin._manage_push(
+            event(user="20003", isolated=True), "状态"
+        )
+        self.assertIn("原神公告", output)
+        self.assertEqual(
+            self.plugin.push_data.push_groups["gs_announce"],
+            ["test-bot:GroupMessage:10001"],
+        )
+
+    async def test_migration_normalizes_qq_group_but_keeps_other_platforms(self):
+        self.plugin.push_data.push_groups["gs_announce"] = [
+            "test-bot:GroupMessage:member1_abcdef123456",
+            "telegram-bot:GroupMessage:-10001:topic:9",
+        ]
+        self.plugin.push_data.migrate_legacy_sessions(
+            platforms=[("test-bot", "qq_official"), ("telegram-bot", "telegram")]
+        )
+        self.assertEqual(
+            self.plugin.push_data.push_groups["gs_announce"],
+            [
+                "test-bot:GroupMessage:abcdef123456",
+                "telegram-bot:GroupMessage:-10001:topic:9",
+            ],
+        )
+
+    async def test_startup_migration_save_failure_does_not_break_construction(self):
+        legacy = {
+            "pushGroups": {
+                "gs_announce": [
+                    "test-bot:GroupMessage:20001_10001",
+                    "test-bot:GroupMessage:20002_10001",
+                ]
+            }
+        }
+        path = Path(self.temp.name) / "push_data.json"
+        path.write_text(json.dumps(legacy), encoding="utf-8")
+        before = path.read_bytes()
+        with patch.object(
+            mod.PushDataStore.save.__globals__["os"],
+            "replace",
+            side_effect=PermissionError("test write denied"),
+        ):
+            store = mod.PushDataStore(platforms=[("test-bot", "aiocqhttp")])
+        self.assertEqual(
+            store.push_groups["gs_announce"], legacy["pushGroups"]["gs_announce"]
+        )
+        self.assertEqual(path.read_bytes(), before)
+        store.migrate_legacy_sessions(platforms=[("test-bot", "aiocqhttp")])
+        self.assertEqual(
+            store.push_groups["gs_announce"], ["test-bot:GroupMessage:10001"]
+        )
 
     async def test_missing_role_falls_back_to_onebot_member_api(self):
         ev = event(raw_role=None)

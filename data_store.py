@@ -4,6 +4,7 @@
 主动发送所需的 unified_msg_origin（三段式：platform_id:MessageType:session_id）。
 """
 
+import copy
 import json
 import os
 import re
@@ -61,7 +62,12 @@ class PushDataStore:
         os.makedirs(self._data_dir, exist_ok=True)
         self._file = os.path.join(self._data_dir, "push_data.json")
         self._data = self._load()
-        self.migrate_legacy_sessions()
+        try:
+            self.migrate_legacy_sessions()
+        except Exception as e:
+            # 启动阶段拿不到平台信息或写入失败时，不能让整个插件加载失败；
+            # 后续首个推送轮次/命令处理会再次重试迁移。
+            logger.warning(f"[push_data] 启动时迁移旧订阅失败，稍后重试: {e}")
 
     # ==================== 属性访问 ====================
 
@@ -85,43 +91,20 @@ class PushDataStore:
 
     # ==================== 旧数据迁移 ====================
 
-    def has_legacy_sessions(self) -> bool:
-        """是否还存在未迁移的裸 session_id（不含 ':'）。
-
-        用于 AstrBot 启动后平台适配器就绪时补做一次迁移。
-        """
-        for section_name in ("pushGroups", "activityPush"):
-            section = self._data.get(section_name)
-            if not isinstance(section, dict):
-                continue
-            for values in section.values():
-                if self._has_legacy_value(values):
-                    return True
-        rotations = self._data.get("activityRotations")
-        if isinstance(rotations, dict):
-            for rot in rotations.values():
-                if isinstance(rot, dict) and self._has_legacy_value(
-                    rot.get("remaining")
-                ):
-                    return True
-        return False
-
-    @staticmethod
-    def _has_legacy_value(values: object) -> bool:
-        if not isinstance(values, list):
-            return False
-        return any(isinstance(v, str) and ":" not in v for v in values)
-
     def migrate_legacy_sessions(
         self, platforms: Optional[Sequence[PlatformInfo]] = None
     ) -> bool:
         """把旧版裸 session_id 迁移成 unified_msg_origin。
 
-        规则（幂等：已含 ':' 的一律不动）：
+        规则（幂等）：
           - 32 位 hex（qq_official 的 group_openid）→
             ``{qq_official 平台 id}:GroupMessage:{raw}``
           - 纯数字（aiocqhttp 群号）→
             ``{aiocqhttp 平台 id}:GroupMessage:{raw}``
+          - aiocqhttp/qq_official 的群 UMO 若 session_id 仍是独立会话的
+            ``{sender}_{group}`` 形式，归一为群级 session_id（与适配器
+            send_by_session 的取值规则一致），避免旧订阅与新订阅重复推送
+          - 其他已含 ':' 的 UMO 原样保留
           - 无法识别 → 记 warning 并保留原值
 
         同时清理同一列表内的重复项；pushGroups / activityPush / activityRotations
@@ -143,6 +126,7 @@ class PushDataStore:
             logger.info("[push_data] 未获取到平台信息，跳过旧订阅 session 迁移")
             return False
 
+        original = copy.deepcopy(self._data)
         changed = False
         migrated_refs: List[str] = []
 
@@ -172,6 +156,16 @@ class PushDataStore:
                     changed = True
                 migrated_refs.extend(migrated_values)
 
+        if changed:
+            try:
+                self.save()
+            except Exception:
+                # 保存失败时不要把已归一的内存数据留在内存里，否则本次
+                # 启动后不会再触发重试；恢复快照后由调用方稍后重试。
+                self._data.clear()
+                self._data.update(original)
+                raise
+
         if migrated_refs:
             # 逐项迁移明细见 DEBUG，INFO 只留一条汇总，避免线上刷屏
             logger.info(
@@ -179,8 +173,6 @@ class PushDataStore:
                 f"共迁移 {len(set(migrated_refs))} 项"
                 f"（列表项引用 {len(migrated_refs)} 处）"
             )
-        if changed:
-            self.save()
         return changed
 
     def _migrate_list(self, values: object) -> Tuple[list, List[str]]:
@@ -206,13 +198,17 @@ class PushDataStore:
         raw = raw.strip()
         if not raw:
             return raw
-        # 已经是三段式（或至少含冒号）→ 视为已迁移，不动
+        # 已经是三段式（或至少含冒号）→ 只做群会话归一，其余字段不动
         if ":" in raw:
             if len(raw.split(":")) < 3:
                 logger.warning(
                     f"[push_data] 订阅 id 含 ':' 但不是三段式，按原样保留: {raw!r}"
                 )
-            return raw
+                return raw
+            normalized = self._normalize_group_session_umo(raw)
+            if normalized != raw:
+                logger.debug(f"[push_data] 归一旧独立会话 {raw!r} → {normalized!r}")
+            return normalized
 
         # 1) 外部注入的解析回调优先
         if self._resolver is not None:
@@ -250,6 +246,32 @@ class PushDataStore:
 
         logger.warning(f"[push_data] 无法识别的旧订阅 id，按原样保留: {raw!r}")
         return raw
+
+    def _normalize_group_session_umo(self, raw: str) -> str:
+        """把独立会话的群 UMO 归一为群级 session_id。
+
+        只处理 aiocqhttp / qq_official 的 GroupMessage。AstrBot 开启
+        unique_session 时生成的 session_id 是 ``{sender}_{group}``，适配器的
+        send_by_session 也按最后一个 ``_`` 之后的部分路由群消息，这里与其保持一致。
+        """
+        parts = raw.split(":", 2)
+        if len(parts) != 3:
+            return raw
+        platform_id, message_type, session_id = parts
+        if message_type != _GROUP_MESSAGE or "_" not in session_id:
+            return raw
+        platform_name = self._platform_name_for_id(platform_id)
+        if platform_name == "aiocqhttp" or platform_name.startswith("qq_official"):
+            group_id = session_id.rsplit("_", 1)[-1]
+            if group_id:
+                return f"{platform_id}:{message_type}:{group_id}"
+        return raw
+
+    def _platform_name_for_id(self, platform_id: str) -> str:
+        for pid, pname in self._platforms:
+            if pid == platform_id:
+                return pname
+        return ""
 
     def _find_platform(self, platform_name: str) -> Optional[str]:
         """按平台类型取第一个 platform_inst 的 id。
