@@ -136,6 +136,13 @@ class Main(Star):
             interval = max(60, int(self.cfg.get("push_interval", 300)))
             await asyncio.sleep(interval)
 
+    def _migrate_push_sessions(self) -> bool:
+        """平台适配器就绪后补做旧订阅迁移；失败由调用方决定如何处理。"""
+        platforms = self._collect_platform_infos()
+        if not platforms:
+            return False
+        return self.push_data.migrate_legacy_sessions(platforms=platforms)
+
     async def _do_push_round(self):
         """执行一轮推送（每条公告一条富文本卡片消息）"""
         window = int(self.cfg.get("push_window", 7200))
@@ -146,11 +153,8 @@ class Main(Star):
         self.dedup.prune()
 
         # AstrBot 启动顺序是「先加载插件、后初始化平台适配器」，插件构造时可能
-        # 拿不到平台信息；首个推送轮次再尝试一次旧订阅迁移（幂等，无变更不写盘）。
-        if self.push_data.has_legacy_sessions():
-            self.push_data.migrate_legacy_sessions(
-                platforms=self._collect_platform_infos()
-            )
+        # 拿不到平台信息；这里补做一次旧订阅迁移（幂等，无变更不写盘）。
+        self._migrate_push_sessions()
 
         # 收集待推送通知 per-session，保留元数据以支持兜底
         pending: Dict[str, List[dict]] = {}
@@ -1095,9 +1099,11 @@ class Main(Star):
                 group = await asyncio.wait_for(event.get_group(), timeout=5)
                 if group:
                     uid = event.get_sender_id()
-                    return uid == str(group.group_owner or "") or uid in {
-                        str(v) for v in (group.group_admins or [])
-                    }
+                    if not uid:
+                        return False
+                    owner = str(group.group_owner or "")
+                    admins = {str(v) for v in (group.group_admins or []) if v}
+                    return (bool(owner) and uid == owner) or uid in admins
         except Exception as e:
             logger.warning(f"[推送权限] 无法核实群管理身份: {e}")
         return False
@@ -1151,6 +1157,11 @@ class Main(Star):
             return "操作仅支持：开启、关闭、状态、测试。"
         if action != "状态" and not await self._is_group_admin(event):
             return self._permission_hint(event)
+        if action != "测试":
+            try:
+                self._migrate_push_sessions()
+            except Exception as e:
+                logger.warning(f"[推送管理] 迁移旧订阅失败，继续处理当前命令: {e}")
         umo = self._event_umo(event)
         if not umo:
             return "无法获取会话标识，未执行操作。"
