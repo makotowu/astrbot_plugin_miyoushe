@@ -25,6 +25,7 @@ from .constants import (
     GAME_CONFIG_KEY,
     GAME_MAP,
     GAME_REGEX,
+    GAME_SUPPORTED_TEXT,
     GAME_URL_KEY,
     TYPE_ALIAS,
     TYPE_MAP,
@@ -65,6 +66,10 @@ _MIYOUSHE_URL_RE = re.compile(
 _ACTIVITY_GAMES: Dict[str, int] = {"gs": 2, "sr": 6}
 # GAME_CONFIG_KEY 反查：config key → gid（用于给不支持的 key 打日志）
 _CONFIG_KEY_TO_GID: Dict[str, int] = {v: k for k, v in GAME_CONFIG_KEY.items()}
+# 运行时解析同样按别名长度降序，避免短别名截断长游戏名
+_GAME_ALIAS_ITEMS: List[Tuple[str, int]] = sorted(
+    GAME_ALIAS.items(), key=lambda item: len(item[0]), reverse=True
+)
 
 # 搜单单条结果展示「文章自带摘要」的截断字数（搜索不调 AI）
 _SEARCH_ITEM_SUMMARY_CHARS = 300
@@ -162,8 +167,8 @@ class Main(Star):
         # 活动到期预警（独立轮询，单独推送）
         await self._check_activity_expiry()
 
-        # 公告 & 资讯推送
-        for gid in [1, 2, 3, 4, 6, 8]:
+        # 公告 & 资讯推送；遍历注册表，新增游戏无需再改轮询列表
+        for gid in GAME_MAP:
             cfg_key = GAME_CONFIG_KEY[gid]
             url_key = GAME_URL_KEY[gid]
 
@@ -1209,7 +1214,7 @@ class Main(Star):
         elif game in GAME_MAP.values():
             gids = [gid for gid, name in GAME_MAP.items() if name == game]
         else:
-            return "无法识别游戏，请指定原神、崩铁、绝区零、崩坏三、崩坏二、未定事件簿或全部。"
+            return f"无法识别游戏，请指定{GAME_SUPPORTED_TEXT}或全部。"
         parts = {
             "公告": ["announce"],
             "资讯": ["info"],
@@ -1245,7 +1250,7 @@ class Main(Star):
 
         Args:
             action(string): 开启、关闭、状态或测试。
-            game(string): 游戏名或全部，如原神、崩铁、绝区零；默认全部。
+            game(string): 游戏名或全部，如原神、崩铁、绝区零、因缘精灵、星布谷地；默认全部。
             news_type(string): 公告、资讯或全部；默认全部。
         """
         return await self._manage_push(event, action, game, news_type)
@@ -1386,6 +1391,7 @@ class Main(Star):
         yield event.plain_result(
             "/米游社推送 - 帮助\n"
             "══════════════════\n\n"
+            f"支持游戏: {GAME_SUPPORTED_TEXT}\n\n"
             "查询 (需指定游戏名，AI 总结):\n"
             "· #原神公告   · #崩铁资讯\n"
             "· #绝区零活动 · #原神公告3\n"
@@ -1415,7 +1421,7 @@ class Main(Star):
 
     @staticmethod
     def _parse_game(msg: str) -> Optional[int]:
-        for alias, gid in GAME_ALIAS.items():
+        for alias, gid in _GAME_ALIAS_ITEMS:
             if alias in msg:
                 return gid
         return None
@@ -1423,13 +1429,12 @@ class Main(Star):
     @staticmethod
     def _require_game(event: AstrMessageEvent) -> Optional[int]:
         msg = event.message_str
-        for alias, gid in GAME_ALIAS.items():
+        for alias, gid in _GAME_ALIAS_ITEMS:
             if alias in msg:
                 return gid
         event.set_result(
             MessageEventResult().message(
-                "请指定游戏名，如 #原神公告 、 #崩铁资讯\n"
-                "支持: 原神 / 崩铁 / 绝区零 / 崩坏三 / 崩坏二 / 未定事件簿"
+                f"请指定游戏名，如 #原神公告 、 #崩铁资讯\n支持: {GAME_SUPPORTED_TEXT}"
             )
         )
         return None

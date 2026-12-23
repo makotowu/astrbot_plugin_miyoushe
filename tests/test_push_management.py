@@ -149,9 +149,46 @@ class PushManagementTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(matches("manual_push", event("#原神推送公告")))
 
     async def test_documented_game_aliases_are_supported(self):
-        for alias, gid in [("星铁", 6), ("崩3", 1), ("崩2", 3)]:
+        aliases = [
+            ("星铁", 6),
+            ("崩3", 1),
+            ("崩2", 3),
+            ("因缘精灵", 9),
+            ("因缘", 9),
+            ("崩坏：因缘精灵", 9),
+            ("星布谷地", 10),
+            ("星布", 10),
+        ]
+        for alias, gid in aliases:
             self.assertTrue(matches("toggle_push", event(f"#开启{alias}公告推送")))
             self.assertEqual(Main._parse_game(alias), gid)
+
+    async def test_new_games_have_miyoushe_ids_names_and_paths(self):
+        for gid, name, slug in [
+            (9, "崩坏：因缘精灵", "hna"),
+            (10, "星布谷地", "planet"),
+        ]:
+            self.assertEqual(mod.GAME_MAP[gid], name)
+            self.assertEqual(mod.GAME_URL_KEY[gid], slug)
+            self.assertEqual(mod.GAME_CONFIG_KEY[gid], slug)
+
+    async def test_tool_manages_new_games(self):
+        result = await self.plugin.miyoushe_push_tool(
+            event(), "开启", "因缘精灵", "资讯"
+        )
+        self.assertIn("已开启", result)
+        self.assertEqual(
+            self.plugin.push_data.push_groups["hna_info"],
+            ["test-bot:GroupMessage:10001"],
+        )
+        result = await self.plugin.miyoushe_push_tool(
+            event(), "开启", "星布谷地", "公告"
+        )
+        self.assertIn("已开启", result)
+        self.assertEqual(
+            self.plugin.push_data.push_groups["planet_announce"],
+            ["test-bot:GroupMessage:10001"],
+        )
 
     async def test_natural_language_tool_is_registered(self):
         from astrbot.core.provider.register import llm_tools
@@ -196,7 +233,14 @@ class PushManagementTests(unittest.IsolatedAsyncioTestCase):
             self.plugin.manage_push_command(event("#开启米游社推送"))
         )
         self.assertIn("全部游戏", output[0])
-        self.assertEqual(len(self.plugin.push_data.push_groups), 12)
+        self.assertEqual(len(self.plugin.push_data.push_groups), 2 * len(mod.GAME_MAP))
+        for key in (
+            "hna_announce",
+            "hna_info",
+            "planet_announce",
+            "planet_info",
+        ):
+            self.assertIn(key, self.plugin.push_data.push_groups)
 
     async def test_subscription_saved_before_first_reply(self):
         gen = self.plugin.toggle_push(event("#开启原神公告推送"))
@@ -393,6 +437,14 @@ class PushManagementTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("仅支持", output[0])
         self.assertEqual(self.plugin.push_data.activity_push_groups, {})
 
+    async def test_new_games_do_not_get_activity_alerts(self):
+        for alias in ("因缘精灵", "星布谷地"):
+            output = await replies(
+                self.plugin.toggle_activity_push(event(f"#开启{alias}活动预警"))
+            )
+            self.assertIn("仅支持", output[0])
+        self.assertEqual(self.plugin.push_data.activity_push_groups, {})
+
     async def test_manual_push_ignores_window_and_only_targets_current_chat(self):
         self.plugin.mhy_client.get_news_list.return_value = [
             {"post": {"post_id": "old-post", "subject": "old article", "created_at": 1}}
@@ -444,6 +496,39 @@ class PushManagementTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             self.plugin.dedup.is_sent("test-bot:GroupMessage:10001|new-post")
         )
+
+    async def test_scheduled_push_uses_new_game_ids_and_links(self):
+        self.plugin._check_activity_expiry = AsyncMock()
+        self.plugin._build_rich_chain = AsyncMock(
+            return_value=("article", mod.MessageChain(chain=[Plain("article")]))
+        )
+        with patch.object(mod.asyncio, "sleep", new=AsyncMock()):
+            for alias, gid, slug in [
+                ("因缘精灵", 9, "hna"),
+                ("星布谷地", 10, "planet"),
+            ]:
+                self.plugin.push_data.push_groups.clear()
+                self.plugin.mhy_client.get_news_list.reset_mock()
+                post_id = f"{slug}-post"
+                self.plugin.mhy_client.get_news_list.return_value = [
+                    {
+                        "post": {
+                            "post_id": post_id,
+                            "subject": "new article",
+                            "created_at": int(time.time()),
+                        }
+                    }
+                ]
+                await self.plugin._manage_push(event(), "开启", alias, "公告")
+                await self.plugin._do_push_round()
+                self.plugin.mhy_client.get_news_list.assert_awaited_once_with(
+                    gids=gid, news_type=1, page_size=10
+                )
+                build_call = self.plugin._build_rich_chain.await_args
+                self.assertEqual(
+                    build_call.args[2],
+                    f"https://www.miyoushe.com/{slug}/article/{post_id}",
+                )
 
     async def test_full_constructor_starts_and_stops_cron(self):
         plugin = Main(self.plugin.context, {})
